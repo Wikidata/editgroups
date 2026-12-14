@@ -250,3 +250,22 @@ CELERYBEAT_SCHEDULE = {
 }
 
 USER_AGENT = "EditGroups (https://www.wikidata.org/wiki/Wikidata:Edit_groups)"
+
+
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "handlers": {
+        "listener_console": {
+            "class": "logging.StreamHandler",
+            "stream": "ext://sys.stdout",
+        },
+    },
+    "loggers": {
+        "store.management.commands.listener": {
+            "handlers": ["listener_console"],
+            "level": "INFO",
+            "propagate": False,
+        },
+    },
+}

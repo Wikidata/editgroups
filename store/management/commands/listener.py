@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-import sys
+import logging
 from datetime import datetime
 from datetime import timedelta
 
@@ -8,6 +8,9 @@ from django.core.management.base import BaseCommand
 from store.stream import WikiEditStream
 from store.utils import grouper
 from store.models import Edit
+
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -21,7 +24,7 @@ class Command(BaseCommand):
     help = "Listens to edits with EventStream"
 
     def handle(self, *args, **options):
-        print("Listening to edits...")
+        logger.info("Listening to edits...")
         s = WikiEditStream()
         try:
             latest_edit_seen = Edit.objects.order_by("-timestamp")[0].timestamp
@@ -29,13 +32,15 @@ class Command(BaseCommand):
         except IndexError:
             fetch_from = None
         offset = fetch_from.isoformat() if fetch_from else "now"
-        print("Starting from offset %s" % offset)
+        logger.info("Starting from offset %s", offset)
 
         for i, batch in enumerate(grouper(s.stream(fetch_from), 50)):
-            if i % 50 == 0:
-                print("batch %d" % i)
-                print(datetime.fromtimestamp(batch[0].get("timestamp")))
-            sys.stdout.flush()
+            if i % 50 == 0 and logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    "Batch %d at %s",
+                    i,
+                    datetime.fromtimestamp(batch[0].get("timestamp")),
+                )
             Edit.ingest_edits(batch)
 
-        print("End of stream")
+        logger.info("End of stream")
