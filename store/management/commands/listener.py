@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-import sys
-from datetime import datetime
+import logging
+import time
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand
@@ -8,6 +8,9 @@ from django.core.management.base import BaseCommand
 from store.stream import WikiEditStream
 from store.utils import grouper
 from store.models import Edit
+
+
+logger = logging.getLogger(__name__)
 
 
 class Command(BaseCommand):
@@ -18,10 +21,12 @@ class Command(BaseCommand):
     """
 
     LOOKBEHIND_OFFSET = timedelta(minutes=5)
+    BATCH_SIZE = 50
+    PROGRESS_EVERY = 50
     help = "Listens to edits with EventStream"
 
     def handle(self, *args, **options):
-        print("Listening to edits...")
+        logger.info("Listening to edits...")
         s = WikiEditStream()
         try:
             latest_edit_seen = Edit.objects.order_by("-timestamp")[0].timestamp
@@ -29,13 +34,19 @@ class Command(BaseCommand):
         except IndexError:
             fetch_from = None
         offset = fetch_from.isoformat() if fetch_from else "now"
-        print("Starting from offset %s" % offset)
+        logger.info("Starting from offset %s", offset)
 
-        for i, batch in enumerate(grouper(s.stream(fetch_from), 50)):
-            if i % 50 == 0:
-                print("batch %d" % i)
-                print(datetime.fromtimestamp(batch[0].get("timestamp")))
-            sys.stdout.flush()
+        started = time.monotonic()
+        edits_processed = 0
+        for i, batch in enumerate(grouper(s.stream(fetch_from), self.BATCH_SIZE)):
             Edit.ingest_edits(batch)
+            edits_processed += sum(edit is not None for edit in batch)
+            if i % self.PROGRESS_EVERY == 0:
+                logger.info(
+                    "Processed %d edits in %d batches (%.0f edits/min)",
+                    edits_processed,
+                    i + 1,
+                    edits_processed * 60 / max(time.monotonic() - started, 1),
+                )
 
-        print("End of stream")
+        logger.info("End of stream")
