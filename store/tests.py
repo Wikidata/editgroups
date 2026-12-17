@@ -1,12 +1,15 @@
 
 from datetime import datetime
+import json
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from pytz import UTC
 import html5lib
 
 from django.conf import settings
 from django.test import TestCase
-from django.test import Client
+from django.test import Client, override_settings
 from django.urls import reverse
 from rest_framework.test import APITestCase
 from caching import invalidation
@@ -358,13 +361,22 @@ class BatchEditsViewTest(APITestCase):
         Batch.objects.all().delete()
 
 class WikiEditStreamTest(unittest.TestCase):
+    @override_settings(WIKI_CODENAME='wikidatawiki', USER_AGENT='EditGroups test')
     def test_stream(self):
-        s = WikiEditStream()
-        for idx, edit in enumerate(s.stream()):
-            if idx > 10:
-                break
-            self.assertEqual('wikidatawiki', edit['wiki'])
-        self.assertEqual(s.headers["User-Agent"], "EditGroups (https://www.wikidata.org/wiki/Wikidata:Edit_groups)")
+        edit = {'wiki': 'wikidatawiki', 'title': 'Q42'}
+        events = [
+            SimpleNamespace(event='ping', data=json.dumps(edit)),
+            SimpleNamespace(event='message', data='not JSON'),
+            SimpleNamespace(event='message', data=json.dumps({'wiki': 'commonswiki'})),
+            SimpleNamespace(event='message', data=json.dumps(edit)),
+        ]
+        with patch('store.stream.EventSource', return_value=events) as source:
+            self.assertEqual(list(WikiEditStream().stream()), [edit])
+        source.assert_called_once_with(
+            'https://stream.wikimedia.org/v2/stream/recentchange',
+            timeout=30,
+            headers={'User-Agent': 'EditGroups test'},
+        )
 
 class PagesTest(TestCase):
 
