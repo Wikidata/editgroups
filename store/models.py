@@ -362,7 +362,12 @@ class Edit(models.Model):
             reverted = False)
 
     @classmethod
-    def ingest_edits(cls, json_batch):
+    def ingest_edits(cls, json_batch, tools=None):
+        """
+        Ingest a batch of edits, as returned by the Event Stream API.
+        By default, edits are matched against all known tools;
+        pass `tools` to restrict ingestion to the given tools.
+        """
         # Map from (toolid, uid, user) to Batch object
         batches = {}
         model_edits = []
@@ -372,7 +377,8 @@ class Edit(models.Model):
         modified_pages = defaultdict(set) # map: batch_key -> set of touched pages
         new_tags = defaultdict(set)
 
-        tools = Tool.objects.all()
+        if tools is None:
+            tools = Tool.objects.all()
 
         for edit_json in json_batch:
             if not edit_json or edit_json.get('namespace') not in settings.WATCHED_NAMESPACES:
@@ -542,15 +548,20 @@ class Edit(models.Model):
         """
         Given a queryset of edits, mark each edit object as reverted and update
         the batch-level statistics accordingly.
+        Edits that were already marked as reverted are left untouched, so that
+        re-ingesting edits (e.g. after a listener restart) does not inflate
+        the batch statistics.
         """
-        nb_updated = qs.update(reverted=True)
         # there is probably a clever way to do this in SQL but there are generally
         # few reverts so this scales fine for now.
-        if nb_updated:
-            for edit in qs:
-                b = edit.batch
-                b.nb_reverted_edits += 1
-                b.save(update_fields=['nb_reverted_edits'])
+        edit_ids = list(qs.filter(reverted=False).values_list('id', flat=True))
+        if not edit_ids:
+            return
+        qs.filter(id__in=edit_ids).update(reverted=True)
+        for edit in qs.filter(id__in=edit_ids):
+            b = edit.batch
+            b.nb_reverted_edits += 1
+            b.save(update_fields=['nb_reverted_edits'])
 
     @classmethod
     def latest_edit_time(cls):

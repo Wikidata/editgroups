@@ -275,6 +275,17 @@ class EditTest(TestCase):
         self.assertEqual(2, batch.nb_reverted)
         self.assertEqual(1, batch.nb_pages)
 
+    def test_ingest_reverts_twice(self):
+        # re-ingesting edits (e.g. when the listener restarts) must not
+        # count the same reverted edits twice
+        Edit.ingest_jsonlines('store/testdata/qs_batch_with_reverts.json')
+        Edit.ingest_jsonlines('store/testdata/qs_batch_with_reverts.json')
+
+        batch = Batch.objects.get()
+        self.assertEqual(5, batch.nb_edits)
+        self.assertEqual(2, batch.nb_reverted)
+        self.assertEqual(2, Edit.objects.filter(reverted=True).count())
+
     def test_deletions(self):
         Edit.ingest_jsonlines('store/testdata/new_items_deleted.json')
         self.assertEqual(1, Batch.objects.count())
