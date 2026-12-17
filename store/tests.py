@@ -77,6 +77,13 @@ class ToolTest(TestCase):
         self.assertEqual(('c367abf', 'Pintoch', 'this was just dumb'),
             tool.match("Pintoch", "/* undo:0||1234|Rageux */ this was just dumb ([[:toollabs:editgroups/b/EG/c367abf|details]])"))
 
+    def test_match_edit(self):
+        tool = Tool.objects.get(shortid='EG')
+        edit = {'namespace': 0, 'user': 'Pintoch',
+                'comment': "/* undo:0||1234|Rageux */ this was just dumb ([[:toollabs:editgroups/b/EG/c367abf|details]])"}
+        self.assertEqual('c367abf', tool.match_edit(edit).uid)
+        self.assertIsNone(tool.match_edit(dict(edit, namespace=2)))
+
         # for deletions, undeletions
         self.assertEqual(('c367abf', 'Pintoch', 'deleting gibberish items'),
             tool.match("Pintoch", "deleting gibberish items ([[:toollabs:editgroups/b/EG/c367abf|details]])"))

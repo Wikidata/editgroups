@@ -80,6 +80,15 @@ class Tool(CachingMixin, models.Model):
 
         return self.Match(uid=uid, user=realuser, summary=summary)
 
+    def match_edit(self, json_edit):
+        """
+        Same as `match`, for an edit returned by the Event Stream API.
+        Edits outside of the watched namespaces never match.
+        """
+        if json_edit.get('namespace') not in settings.WATCHED_NAMESPACES:
+            return None
+        return self.match(json_edit['user'], json_edit['comment'])
+
     @cached_property
     def nb_batches(self):
         return self.batch_set.count()
@@ -402,7 +411,7 @@ class Edit(models.Model):
             match = None
             matching_tool = None
             for tool in tools:
-                match = tool.match(edit_json['user'], edit_json['comment'])
+                match = tool.match_edit(edit_json)
                 if match is not None:
                     matching_tool = tool
                     break
