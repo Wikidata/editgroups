@@ -338,9 +338,8 @@ class EditTest(TestCase):
         Edit.ingest_jsonlines('store/testdata/one_or_batch.json')
 
         edit = Edit.objects.all().order_by('timestamp')[0]
-        self.assertEqual('https://www.wikidata.org/w/index.php?diff={newrevid}&oldid={oldrevid}'.format(
-                newrevid=edit.newrevid, oldrevid=edit.oldrevid), edit.url)
-        self.assertEqual('<Edit {url} >'.format(url=edit.url), str(edit))
+        self.assertEqual(f'https://www.wikidata.org/w/index.php?diff={edit.newrevid}&oldid={edit.oldrevid}', edit.url)
+        self.assertEqual(f'<Edit {edit.url} >', str(edit))
 
     def test_current_lag(self):
         Edit.ingest_jsonlines('store/testdata/one_or_batch.json')
