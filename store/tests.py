@@ -8,6 +8,7 @@ from pytz import UTC
 import html5lib
 
 from django.conf import settings
+from django.test import override_settings
 from django.test import TestCase
 from django.test import Client, override_settings
 from django.urls import reverse
@@ -434,6 +435,13 @@ b'archived,author,avg_diffsize,duration,editing_speed,ended,entities_speed,full_
     def test_batch_404(self):
         response = self.client.get('/b/ST/3849384/')
         self.assertEqual(404, response.status_code)
+
+    @override_settings(MEDIAWIKI_NAME='Commons')
+    def test_batch_404_wiki_name(self):
+        response = self.client.get('/b/ST/3849384/', HTTP_ACCEPT='text/html')
+        self.assertEqual(404, response.status_code)
+        self.assertIn(b'No such edit group exists on Commons;', response.content)
+        self.assertIn(b'lagging behind the Commons edit stream', response.content)
 
     def test_batch_redirect(self):
         response = self.client.get('/b/OR/')
