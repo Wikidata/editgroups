@@ -370,9 +370,9 @@ class WikiEditStreamTest(unittest.TestCase):
             SimpleNamespace(event='message', data=json.dumps({'wiki': 'commonswiki'})),
             SimpleNamespace(event='message', data=json.dumps(edit)),
         ]
-        with patch('store.stream.EventSource', return_value=events) as source:
+        with patch('store.stream.EventSource', return_value=events) as event_source:
             self.assertEqual(list(WikiEditStream().stream()), [edit])
-        source.assert_called_once_with(
+        event_source.assert_called_once_with(
             'https://stream.wikimedia.org/v2/stream/recentchange',
             timeout=30,
             headers={'User-Agent': 'EditGroups test'},
