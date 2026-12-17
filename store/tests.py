@@ -1,28 +1,29 @@
 
-from datetime import datetime
 import json
-from types import SimpleNamespace
 import unittest
+from datetime import datetime, timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
-from pytz import UTC
+
 import html5lib
-
-from django.conf import settings
-from django.test import TestCase
-from django.test import Client, override_settings
-from django.urls import reverse
-from rest_framework.test import APITestCase
 from caching import invalidation
-
-from .models import Tool
-from .models import Edit
-from .models import Batch
-from .stream import WikiEditStream
-from .management.commands.listener import Command as ListenerCommand
-from tagging.utils import FileBasedDiffInspector
-from tagging.utils import BatchInspectorStub
-from revert.models import RevertTask
+from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.management import call_command
+from django.core.management.base import CommandError
+from django.test import Client, TestCase, override_settings
+from django.urls import reverse
+from pytz import UTC
+from rest_framework.test import APITestCase
+
+from revert.models import RevertTask
+from tagging.utils import BatchInspectorStub, FileBasedDiffInspector
+
+from .management.commands.listener import Command as ListenerCommand
+from .management.commands.manual_listener import Command as ManualListenerCommand
+from .models import Batch, Edit, Tool
+from .stream import WikiEditStream
+
 
 class ToolTest(TestCase):
     def setUp(self):
@@ -395,6 +396,88 @@ class ListenerLoggingTest(unittest.TestCase):
         # listener.py uses getLogger(__name__); if that name and the settings key drift apart,
         # the listener's logs would silently fall through to the root logger.
         self.assertEqual(settings.LISTENER_LOGGER, ListenerCommand.__module__)
+
+
+def load_events(fname):
+    with open(fname) as f:
+        return [json.loads(line) for line in f if line.strip()]
+
+
+class ManualListenerTest(TestCase):
+    start = datetime(2018, 3, 6, 16, 39, 18, tzinfo=UTC)
+    end = datetime(2018, 3, 6, 16, 45, 47, tzinfo=UTC)
+
+    def setUp(self):
+        invalidation.cache.clear()
+        # The listener captured everything but three edits of the OR batch;
+        # the QSv2 batch (one day later) falls outside of the replayed range.
+        self.events = sorted(
+            load_events('store/testdata/one_or_batch.json') + load_events('store/testdata/one_qs_batch.json'),
+            key=lambda edit: edit['timestamp'])
+        # the three first edits of the OR batch were never seen by the listener
+        tool = Tool.objects.get(shortid='OR')
+        matched = [edit for edit in self.events if tool.match(edit['user'], edit['comment'])]
+        self.missed = [edit['id'] for edit in matched[:3]]
+        Edit.ingest_edits([edit for edit in self.events if edit['id'] not in self.missed])
+        self.batch = Batch.objects.get(tool__shortid='OR')
+        self.kept = list(Edit.objects.filter(batch=self.batch).values())
+        self.qs_batch = Batch.objects.get(tool__shortid='QSv2')
+        self.qs_kept = list(Edit.objects.filter(batch=self.qs_batch).values())
+
+    def replay(self, **overrides):
+        options = {'tool': 'OR', 'start': self.start.isoformat(), 'end': self.end.isoformat()}
+        options.update(overrides)
+        with patch('store.management.commands.manual_listener.WikiEditStream') as stream_class:
+            stream_class.return_value.stream.return_value = self.events
+            call_command('manual_listener', **options)
+        stream_class.return_value.stream.assert_called_once_with(
+            from_time=ManualListenerCommand().parse_date(options['start'], 'start'))
+
+    def test_ingests_missed_edits_only(self):
+        # before the replay: the three missed edits are missing
+        self.assertEqual(48, Edit.objects.filter(batch=self.batch).count())
+        self.assertEqual(48, Batch.objects.get(id=self.batch.id).nb_edits)
+        self.assertEqual(0, Edit.objects.filter(id__in=self.missed).count())
+
+        self.replay()
+        self.assertEqual(51, Edit.objects.filter(batch=self.batch).count())
+        self.assertEqual(51, Batch.objects.get(id=self.batch.id).nb_edits)
+        # edits that were already captured were not touched
+        self.assertEqual(self.kept, list(Edit.objects.filter(batch=self.batch).exclude(id__in=self.missed).values()))
+        self.assertEqual(3, Edit.objects.filter(batch=self.batch, id__in=self.missed).count())
+        # the QSv2 batch is after the replayed range: it should not be touched
+        self.assertEqual(self.qs_kept, list(Edit.objects.filter(batch=self.qs_batch).values()))
+        self.assertEqual(1, Batch.objects.filter(tool__shortid='QSv2').count())
+
+    def test_replaying_twice_changes_nothing(self):
+        self.replay()
+        before = list(Edit.objects.values()) + list(Batch.objects.values())
+        self.replay()
+        self.assertEqual(before, list(Edit.objects.values()) + list(Batch.objects.values()))
+
+    def test_pure_dates(self):
+        # a plain date spans the whole day, in UTC
+        self.replay(start='2018-03-06', end='2018-03-06')
+        self.assertEqual(51, Edit.objects.filter(batch=self.batch).count())
+        self.assertEqual(51, Batch.objects.get(id=self.batch.id).nb_edits)
+        with self.assertRaises(CommandError):
+            self.replay(start='2018-03-06', end='2018-03-05')
+
+    def test_invalid_range(self):
+        with self.assertRaises(CommandError):
+            self.replay(end='not a date')
+        with self.assertRaises(CommandError):
+            self.replay(end=(self.start - timedelta(minutes=1)).isoformat())
+
+    def test_unknown_tool(self):
+        with self.assertRaises(CommandError):
+            self.replay(tool='NOPE')
+
+    def test_edits_in_range_stops_past_the_end(self):
+        end = datetime.fromtimestamp(self.events[0]['timestamp'], UTC)
+        edits = list(ManualListenerCommand().edits_in_range(self.events, self.start - timedelta(hours=1), end))
+        self.assertEqual(end, datetime.fromtimestamp(edits[-1]['timestamp'], UTC))
+
 
 class PagesTest(TestCase):
 
