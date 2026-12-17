@@ -1,34 +1,32 @@
 #!/usr/bin/env python
 """
-Replays the Wikimedia edit stream for a given tool and time range,
+Replays the edit history of the wiki for a given tool and time range,
 ingesting the edits that the regular listener missed.
 """
 
 import re
-from datetime import datetime, time, timedelta
+from time import monotonic
+from collections import defaultdict
+from datetime import datetime, time
 
-from django.conf import settings
 from django.core.management.base import BaseCommand, CommandError
 from django.utils.dateparse import parse_date, parse_datetime
 from pytz import UTC
 
-from store.models import Edit, Tool
-from store.stream import WikiEditStream
+from store.models import Batch, Edit, Tool
 from store.utils import grouper
+from store.wikihistory import WikiHistory
 
 
 class Command(BaseCommand):
     help = (
-        "Replays the edit stream between two dates for a single tool, "
+        "Replays the edit history between two dates for a single tool, "
         "ingesting edits that the listener missed. Edits already "
         "captured are left untouched."
     )
 
     BATCH_SIZE = 50
     PROGRESS_EVERY = 20  # batches
-    # Events of a given second can be delivered slightly after later ones,
-    # so keep reading the stream a bit past the end date before stopping.
-    MAX_EVENT_DELAY = timedelta(minutes=5)
 
     def add_arguments(self, parser):
         parser.add_argument(
@@ -71,6 +69,34 @@ class Command(BaseCommand):
             return parsed.astimezone(UTC)
         raise CommandError(f"Invalid {name} date: {value}")
 
+    @staticmethod
+    def known_revisions(tool, changes):
+        """
+        Returns the ids of the changes made with the tool, and among those
+        the ones whose revision was already captured: the listener stores
+        edits under their recent change id, not their revision id.
+        """
+        tool_changes = set()
+        changes_by_revid = defaultdict(list)
+        revids_by_uid = defaultdict(list)
+        for change in changes:
+            match = tool.match_edit(change)
+            if match:
+                revid = change["revision"]["new"]
+                tool_changes.add(change["id"])
+                changes_by_revid[revid].append(change["id"])
+                revids_by_uid[match.uid].append(revid)
+        known = set()
+        for uid, revids in revids_by_uid.items():
+            batch = Batch.objects.filter(tool=tool, uid=uid).first()
+            if batch:
+                captured = Edit.objects.filter(
+                    batch=batch, newrevid__in=revids
+                ).values_list("newrevid", flat=True)
+                for revid in captured:
+                    known.update(changes_by_revid[revid])
+        return tool_changes, known
+
     def get_tool(self, tool_id):
         try:
             return Tool.objects.get(shortid=tool_id)
@@ -80,25 +106,6 @@ class Command(BaseCommand):
             except (ValueError, Tool.DoesNotExist):
                 raise CommandError(f"No tool with short id or id: {tool_id}")
 
-    def edits_in_range(self, stream, start, end):
-        """
-        Yields the edits of the stream whose timestamp lies between
-        both dates (inclusive), stopping once the stream is past the range.
-        """
-        for edit in stream:
-            timestamp = datetime.fromtimestamp(edit["timestamp"], tz=UTC)
-            if timestamp > end + self.MAX_EVENT_DELAY:
-                break
-            if start <= timestamp <= end:
-                yield edit
-
-    @staticmethod
-    def is_edit_of_tool(tool, edit):
-        return (
-            edit.get("namespace") in settings.WATCHED_NAMESPACES
-            and tool.match(edit.get("user"), edit.get("comment")) is not None
-        )
-
     def handle(self, *args, **options):
         tool = self.get_tool(options["tool"])
         start = self.parse_date(options["start"], "start")
@@ -107,27 +114,72 @@ class Command(BaseCommand):
             raise CommandError("The end date must be after the start date")
 
         self.stdout.write(
-            f"Replaying edits of {tool.name} between {start.isoformat()} and {end.isoformat()}"
+            f"Replaying the history of {tool.name} between {start.isoformat()} and {end.isoformat()}"
         )
 
-        nb_seen = nb_known = 0
-        stream = WikiEditStream().stream(from_time=start)
-        batches = grouper(self.edits_in_range(stream, start, end), self.BATCH_SIZE)
-        for i, batch in enumerate(batches):
-            edits = [
-                edit for edit in batch if edit and self.is_edit_of_tool(tool, edit)
+        nb_changes = nb_seen = nb_known = 0
+        unresolved = []  # ingested edits whose length before the edit is unknown
+        history = WikiHistory()
+        started = monotonic()
+        for i, batch in enumerate(
+            grouper(history.changes(start, end), self.BATCH_SIZE)
+        ):
+            changes_in_batch = [change for change in batch if change]
+            nb_changes += len(changes_in_batch)
+            tool_changes, known = self.known_revisions(tool, changes_in_batch)
+            nb_seen += len(tool_changes)
+            nb_known += len(known)
+            # edits already captured (under another id) are left untouched
+            new_changes = [
+                c for c in changes_in_batch if c["id"] in tool_changes - known
             ]
-            nb_seen += len(edits)
-            nb_known += Edit.objects.filter(
-                id__in=[edit["id"] for edit in edits]
-            ).count()
-            Edit.ingest_edits(batch, tools=[tool])
+            unresolved.extend(c for c in new_changes if c["length"]["old"] is None)
+            Edit.ingest_edits(new_changes, tools=[tool])
             if i % self.PROGRESS_EVERY == 0:
                 self.stdout.write(
                     f"{nb_seen} edits seen so far, {nb_known} already captured"
                 )
 
+        if not nb_changes:
+            raise CommandError("No change was found in this range")
+
+        self.stdout.write(
+            f"Replayed in {(monotonic() - started) / 60:.0f} minutes"
+        )
+        nb_resolved = self.resolve_old_lengths(history, unresolved)
+        self.stdout.write(
+            f"Resolved lengths in {(monotonic() - started) / 60:.0f} minutes"
+        )
         self.stdout.write(
             f"Done: {nb_seen} edits by {tool.name} in this range, "
-            f"{nb_known} already captured, {nb_seen - nb_known} newly ingested."
+            f"{nb_known} already captured, {nb_seen - nb_known} newly ingested, "
+            f"length found before {nb_resolved} of {len(unresolved)} of them."
         )
+
+    @staticmethod
+    def resolve_old_lengths(history, changes):
+        """
+        Fills the length of the page before each of the given ingested edits,
+        which was not in the results of the replay, and corrects the total
+        diff size of their batches accordingly. Returns the number of
+        edits for which it could be found.
+        """
+        if not changes:
+            return 0
+        edits = Edit.objects.in_bulk([change["id"] for change in changes])
+        sizes = history.sizes_of({change["revision"]["old"] for change in changes})
+        delta_by_batch = defaultdict(int)
+        resolved = []
+        for change in changes:
+            edit = edits.get(change["id"])
+            size = sizes.get(change["revision"]["old"])
+            if edit is not None and size is not None:
+                edit.oldlength = size
+                resolved.append(edit)
+                delta_by_batch[edit.batch_id] -= size
+        Edit.objects.bulk_update(resolved, ["oldlength"])
+        batches = Batch.objects.in_bulk(delta_by_batch)
+        for batch_id, delta in delta_by_batch.items():
+            batches[batch_id].total_diffsize += delta
+        Batch.objects.bulk_update(batches.values(), ["total_diffsize"])
+        return len(resolved)

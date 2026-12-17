@@ -1,0 +1,188 @@
+"""
+Fetchs the edits of a time range from the wiki's Action API:
+`list=allrevisions` for the edits and `list=logevents` for deletions
+and restorations. Unlike the edit stream (~9 days) or `list=recentchanges`
+(~30 days), this covers the whole history of the wiki.
+"""
+
+import heapq
+import time
+from datetime import datetime
+
+import requests
+from django.conf import settings
+
+# 'patrolled' needs a patrol right, and 'flags' only tells 'minor':
+# the bot flag is not available there.
+ARVPROP = "ids|timestamp|user|comment|parsedcomment|size|flags"
+LEPROP = "ids|type|user|timestamp|comment|parsedcomment|title"
+
+
+def to_unix_timestamp(iso_timestamp):
+    return int(datetime.fromisoformat(iso_timestamp.replace("Z", "+00:00")).timestamp())
+
+
+def to_stream_change(rc, page, old_length=None):
+    """
+    Converts a revision returned by `list=allrevisions` (formatversion=2)
+    to the format of the Event Stream, which the ingestion understands.
+    The id of the change is the revision id (the stream uses the recent
+    change id instead). The length before the edit is None when unknown.
+    """
+    return {
+        "id": rc["revid"],
+        "type": "edit",
+        "namespace": page["ns"],
+        "title": page["title"],
+        # comment and user are omitted when revision-deleted
+        "user": rc.get("user", ""),
+        "comment": rc.get("comment", ""),
+        "parsedcomment": rc.get("parsedcomment", ""),
+        "bot": False,
+        "minor": rc.get("minor", False),
+        "patrolled": False,
+        "timestamp": to_unix_timestamp(rc["timestamp"]),
+        "revision": {"old": rc["parentid"], "new": rc["revid"]},
+        "length": {"old": 0 if rc["parentid"] == 0 else old_length, "new": rc["size"]},
+        "meta": {"uri": settings.MEDIAWIKI_BASE_URL + page["title"]},
+    }
+
+
+def to_stream_log_event(log):
+    """
+    Converts a deletion or restoration returned by `list=logevents`
+    (formatversion=2) to the format of the Event Stream.
+    """
+    return {
+        # negative, so that log ids do not collide with the revision ids
+        "id": -log["logid"],
+        "type": "log",
+        "log_action": log["action"],
+        "namespace": log["ns"],
+        "title": log["title"],
+        "user": log.get("user", ""),
+        "comment": log.get("comment", ""),
+        "parsedcomment": log.get("parsedcomment", ""),
+        "bot": False,
+        "minor": False,
+        "patrolled": False,
+        "timestamp": to_unix_timestamp(log["timestamp"]),
+        "revision": {},
+        "length": {},
+        "meta": {"uri": settings.MEDIAWIKI_BASE_URL + log["title"]},
+    }
+
+
+class WikiHistory:
+    def __init__(self, endpoint=None, session=None):
+        self.endpoint = endpoint or settings.MEDIAWIKI_API_ENDPOINT
+        self.session = session or requests.Session()
+        self.session.headers["User-Agent"] = settings.USER_AGENT
+
+    MAX_RETRIES = 5
+    RETRY_DELAY = 2  # seconds, doubled at each retry
+
+    def query(self, params):
+        """
+        Queries the API, following pagination, and yields each response.
+        Errors and rate limits are retried with an increasing delay.
+        """
+        params = dict(params, action="query", format="json", formatversion=2)
+        while True:
+            data = self.get(params)
+            yield data
+            if "continue" not in data:
+                break
+            params.update(data["continue"])
+
+    def get(self, params):
+        for attempt in range(self.MAX_RETRIES):
+            response = self.session.get(self.endpoint, params=params, timeout=30)
+            try:
+                if response.status_code in (429, 503) or response.status_code >= 500:
+                    raise requests.HTTPError(response=response)
+                return response.json()
+            except (requests.HTTPError, requests.exceptions.JSONDecodeError):
+                if attempt == self.MAX_RETRIES - 1:
+                    raise
+                retry_after = response.headers.get("Retry-After")
+                delay = self.RETRY_DELAY * 2**attempt
+                time.sleep(int(retry_after) if retry_after else delay)
+
+    def changes(self, start, end):
+        """
+        Yields the changes of the watched namespaces whose timestamp lies
+        between both dates (inclusive), oldest first, in the format of
+        the Event Stream.
+        """
+        namespaces = "|".join(str(ns) for ns in settings.WATCHED_NAMESPACES)
+        revisions = self.revisions(
+            list="allrevisions",
+            arvprop=ARVPROP,
+            arvlimit="max",
+            arvdir="newer",
+            arvnamespace=namespaces,
+            arvstart=start.isoformat(),
+            arvend=end.isoformat(),
+        )
+        log_events = self.log_events(
+            list="logevents",
+            letype="delete",
+            leprop=LEPROP,
+            lelimit="max",
+            ledir="newer",
+            lestart=start.isoformat(),
+            leend=end.isoformat(),
+        )
+        return heapq.merge(
+            revisions, log_events, key=lambda change: change["timestamp"]
+        )
+
+    def revisions(self, **params):
+        """
+        Yields the revisions page by page, oldest first. The length of the
+        page before the revision is only given when the parent revision is
+        in the same (or previous) page of results; otherwise it is None,
+        to be resolved later with `sizes_of` for the revisions of interest.
+        """
+        previous_sizes = {}  # revision id -> size, for parents in the previous page
+        for data in self.query(params):
+            sizes = dict(previous_sizes)
+            for page in data["query"]["allrevisions"]:
+                for rc in page["revisions"]:
+                    sizes[rc["revid"]] = rc["size"]
+            previous_sizes = sizes
+            changes = [
+                to_stream_change(rc, page, old_length=sizes.get(rc["parentid"]))
+                for page in data["query"]["allrevisions"]
+                for rc in page["revisions"]
+            ]
+            # the revisions of a page are listed together, not by increasing date
+            changes.sort(key=lambda change: change["timestamp"])
+            yield from changes
+
+    def sizes_of(self, revision_ids):
+        """
+        Returns the sizes of the given revisions (at most 50 per request).
+        """
+        sizes = {}
+        revision_ids = list(revision_ids)
+        for i in range(0, len(revision_ids), 50):
+            data = next(
+                self.query(
+                    {
+                        "prop": "revisions",
+                        "revids": "|".join(map(str, revision_ids[i : i + 50])),
+                        "rvprop": "ids|size",
+                    }
+                )
+            )
+            for page in data["query"]["pages"]:
+                for rc in page.get("revisions", []):
+                    sizes[rc["revid"]] = rc["size"]
+        return sizes
+
+    def log_events(self, **params):
+        for data in self.query(params):
+            for log in data["query"]["logevents"]:
+                yield to_stream_log_event(log)

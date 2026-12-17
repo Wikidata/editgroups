@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import html5lib
+import requests_mock
 from caching import invalidation
 from django.conf import settings
 from django.contrib.auth.models import User
@@ -22,6 +23,7 @@ from tagging.utils import BatchInspectorStub, FileBasedDiffInspector
 from .management.commands.listener import Command as ListenerCommand
 from .management.commands.manual_listener import Command as ManualListenerCommand
 from .models import Batch, Edit, Tool
+from .wikihistory import WikiHistory, to_stream_change, to_stream_log_event
 from .stream import WikiEditStream
 
 
@@ -77,16 +79,16 @@ class ToolTest(TestCase):
         self.assertEqual(('c367abf', 'Pintoch', 'this was just dumb'),
             tool.match("Pintoch", "/* undo:0||1234|Rageux */ this was just dumb ([[:toollabs:editgroups/b/EG/c367abf|details]])"))
 
+        # for deletions, undeletions
+        self.assertEqual(('c367abf', 'Pintoch', 'deleting gibberish items'),
+            tool.match("Pintoch", "deleting gibberish items ([[:toollabs:editgroups/b/EG/c367abf|details]])"))
+
     def test_match_edit(self):
         tool = Tool.objects.get(shortid='EG')
         edit = {'namespace': 0, 'user': 'Pintoch',
                 'comment': "/* undo:0||1234|Rageux */ this was just dumb ([[:toollabs:editgroups/b/EG/c367abf|details]])"}
         self.assertEqual('c367abf', tool.match_edit(edit).uid)
         self.assertIsNone(tool.match_edit(dict(edit, namespace=2)))
-
-        # for deletions, undeletions
-        self.assertEqual(('c367abf', 'Pintoch', 'deleting gibberish items'),
-            tool.match("Pintoch", "deleting gibberish items ([[:toollabs:editgroups/b/EG/c367abf|details]])"))
 
     def test_nb_batches(self):
         tool = Tool.objects.get(shortid='OR')
@@ -433,11 +435,12 @@ class ManualListenerTest(TestCase):
     def replay(self, **overrides):
         options = {'tool': 'OR', 'start': self.start.isoformat(), 'end': self.end.isoformat()}
         options.update(overrides)
-        with patch('store.management.commands.manual_listener.WikiEditStream') as stream_class:
-            stream_class.return_value.stream.return_value = self.events
+        command = ManualListenerCommand()
+        with patch('store.management.commands.manual_listener.WikiHistory') as history:
+            history.return_value.changes.return_value = self.events
             call_command('manual_listener', **options)
-        stream_class.return_value.stream.assert_called_once_with(
-            from_time=ManualListenerCommand().parse_date(options['start'], 'start'))
+        history.return_value.changes.assert_called_once_with(
+            command.parse_date(options['start'], 'start'), command.parse_date(options['end'], 'end'))
 
     def test_ingests_missed_edits_only(self):
         # before the replay: the three missed edits are missing
@@ -454,6 +457,22 @@ class ManualListenerTest(TestCase):
         # the QSv2 batch is after the replayed range: it should not be touched
         self.assertEqual(self.qs_kept, list(Edit.objects.filter(batch=self.qs_batch).values()))
         self.assertEqual(1, Batch.objects.filter(tool__shortid='QSv2').count())
+
+    def test_resolves_lengths_before_edits(self):
+        # the length before a missed edit is unknown: it is fetched afterwards
+        parents = {e['revision']['old'] for e in self.events if e['id'] in self.missed}
+        with patch('store.management.commands.manual_listener.WikiHistory') as history:
+            history.return_value.changes.return_value = [
+                dict(edit, length={'old': None, 'new': 999}) if edit['id'] in self.missed else edit
+                for edit in self.events]
+            history.return_value.sizes_of.return_value = dict.fromkeys(parents, 50)
+            call_command('manual_listener', tool='OR', start=self.start.isoformat(), end=self.end.isoformat())
+        history.return_value.sizes_of.assert_called_once_with(parents)
+        batch = Batch.objects.get(id=self.batch.id)
+        self.assertEqual(51, batch.nb_edits)
+        edits = list(batch.edits.all())
+        self.assertTrue(all(e.oldlength == 50 for e in edits if e.id in self.missed))
+        self.assertEqual(sum(e.newlength - e.oldlength for e in edits), batch.total_diffsize)
 
     def test_replaying_twice_changes_nothing(self):
         self.replay()
@@ -479,10 +498,78 @@ class ManualListenerTest(TestCase):
         with self.assertRaises(CommandError):
             self.replay(tool='NOPE')
 
-    def test_edits_in_range_stops_past_the_end(self):
-        end = datetime.fromtimestamp(self.events[0]['timestamp'], UTC)
-        edits = list(ManualListenerCommand().edits_in_range(self.events, self.start - timedelta(hours=1), end))
-        self.assertEqual(end, datetime.fromtimestamp(edits[-1]['timestamp'], UTC))
+    def test_tool_given_by_numeric_id(self):
+        self.replay(tool=str(self.batch.tool.id))
+        self.assertEqual(51, Edit.objects.filter(batch=self.batch).count())
+
+    def test_unreplayable_range(self):
+        # nothing found in the range: nothing is ingested, in vain
+        with patch('store.management.commands.manual_listener.WikiHistory') as history:
+            history.return_value.changes.return_value = []
+            with self.assertRaises(CommandError):
+                call_command('manual_listener', tool='OR', start=self.start.isoformat(), end=self.end.isoformat())
+        self.assertEqual(48, Edit.objects.filter(batch=self.batch).count())
+
+
+class WikiHistoryTest(unittest.TestCase):
+    start = datetime(2018, 3, 6, 16, 39, 18, tzinfo=UTC)
+    end = datetime(2018, 3, 6, 16, 45, 47, tzinfo=UTC)
+    revision = {'revid': 111, 'parentid': 110, 'minor': False, 'user': 'Example', 'size': 2,
+                'timestamp': '2018-03-06T16:39:18Z', 'comment': 'c', 'parsedcomment': '<p>c</p>'}
+    page = {'pageid': 1, 'ns': 0, 'title': 'Q42', 'revisions': [revision]}
+
+    def test_to_stream_change(self):
+        change = to_stream_change(self.revision, self.page, old_length=1)
+        self.assertEqual(111, change['id'])
+        self.assertEqual(1520354358, change['timestamp'])
+        self.assertEqual({'old': 110, 'new': 111}, change['revision'])
+        self.assertEqual({'old': 1, 'new': 2}, change['length'])
+        self.assertEqual('https://www.wikidata.org/wiki/Q42', change['meta']['uri'])
+        # comment and user are omitted for revision-deleted revisions
+        hidden = to_stream_change({'revid': 111, 'parentid': 110, 'size': 2, 'timestamp': '2018-03-06T16:39:18Z'}, self.page)
+        self.assertEqual(('', ''), (hidden['user'], hidden['comment']))
+
+    def test_to_stream_log_event(self):
+        log = {'logid': 7, 'type': 'delete', 'action': 'restore', 'ns': 0, 'title': 'Q42',
+               'user': 'Admin', 'timestamp': '2018-03-06T16:40:00Z', 'comment': 'c', 'parsedcomment': 'c'}
+        change = to_stream_log_event(log)
+        self.assertEqual(-7, change['id'])
+        self.assertEqual('restore', change['log_action'])
+        self.assertEqual(1520354400, change['timestamp'])
+
+    def test_changes(self):
+        # two pages of revisions, the second one continuing the first;
+        # the length before 111 is unknown: its parent is not in the results
+        second_revision = dict(self.revision, revid=112, parentid=111, size=3, timestamp='2018-03-06T16:39:19Z')
+        pages = [
+            {'query': {'allrevisions': [dict(self.page, revisions=[self.revision, second_revision])]},
+             'continue': {'arvcontinue': '20180306163918|111', 'continue': '-||'}},
+            {'query': {'logevents': []}},
+            {'query': {'allrevisions': [dict(self.page, revisions=[dict(self.revision, revid=113, parentid=0, timestamp='2018-03-06T16:39:20Z')])]}},
+        ]
+        with requests_mock.mock() as m:
+            m.get(settings.MEDIAWIKI_API_ENDPOINT, [{'json': response} for response in pages])
+            changes = list(WikiHistory().changes(self.start, self.end))
+        self.assertEqual([111, 112, 113], [change['id'] for change in changes])
+        self.assertEqual([{'old': None, 'new': 2}, {'old': 2, 'new': 3}, {'old': 0, 'new': 2}],
+                         [change['length'] for change in changes])
+        # requests_mock lowercases the query string values
+        requests_sent = m.request_history[0].qs
+        self.assertEqual(['newer'], requests_sent['arvdir'])
+        self.assertEqual(['2018-03-06t16:39:18+00:00'], requests_sent['arvstart'])
+        self.assertEqual(['0|120|122|146|640|6'], requests_sent['arvnamespace'])
+        self.assertEqual(['20180306163918|111'], m.request_history[2].qs['arvcontinue'])
+        self.assertEqual(['delete'], m.request_history[1].qs['letype'])
+        self.assertEqual(3, len(m.request_history))
+
+    def test_sizes_of(self):
+        missing = {'pageid': 1, 'missing': True}
+        pages = [{'query': {'pages': [{'revisions': [{'revid': 110, 'size': 1}]}, missing]}}]
+        with requests_mock.mock() as m:
+            m.get(settings.MEDIAWIKI_API_ENDPOINT, [{'json': response} for response in pages])
+            sizes = WikiHistory().sizes_of([110, 111])
+        self.assertEqual({110: 1}, sizes)
+        self.assertEqual(['110|111'], m.request_history[0].qs['revids'])
 
 
 class PagesTest(TestCase):
