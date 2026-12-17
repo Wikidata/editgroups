@@ -1,9 +1,9 @@
 sseclient
-django==5.2.7
+django==5.2.20
 django-bulk-update==2.2.0
 django-redis-cache==3.0.1
 django-cache-machine==1.2.0
-djangorestframework==3.16.1
+djangorestframework==3.18.2
 django-filter==25.1
 django-extensions==4.1
 python-dateutil==2.9.0.post0
@@ -15,5 +15,5 @@ cached-property==2.0.1
 requests-oauthlib==2.0.0
 celery==5.5.3
 requests-mock==1.12.1
-lxml==6.0.2
+lxml==6.1.0
 djangorestframework-csv==3.0.2
