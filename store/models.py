@@ -494,12 +494,11 @@ class Edit(models.Model):
             try:
                 with transaction.atomic():
                     Edit.objects.bulk_create(model_edits)
-            except IntegrityError as e:
+            except IntegrityError:
                 # Oops! Some of them existed already!
                 # Let's add them one by one instead.
                 for edit in model_edits:
-                    try:
-                        existing_edit = Edit.objects.get(id=edit.id)
+                    if Edit.objects.filter(id=edit.id).exists():
                         # this edit was already seen: we need to remove it
                         # from the associated batch count
                         batch_key = (edit.batch.tool.shortid, edit.batch.uid)
@@ -511,7 +510,7 @@ class Edit(models.Model):
                                 batch.nb_new_pages -= 1
                             if edit.reverted:
                                 batch.nb_reverted_edits -= 1
-                    except Edit.DoesNotExist:
+                    else:
                         edit.save()
 
             # update batch objects
