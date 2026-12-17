@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 import logging
-from datetime import datetime
+import time
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand
@@ -21,6 +21,8 @@ class Command(BaseCommand):
     """
 
     LOOKBEHIND_OFFSET = timedelta(minutes=5)
+    BATCH_SIZE = 50
+    PROGRESS_EVERY = 50
     help = "Listens to edits with EventStream"
 
     def handle(self, *args, **options):
@@ -34,13 +36,17 @@ class Command(BaseCommand):
         offset = fetch_from.isoformat() if fetch_from else "now"
         logger.info("Starting from offset %s", offset)
 
-        for i, batch in enumerate(grouper(s.stream(fetch_from), 50)):
-            if i % 50 == 0 and logger.isEnabledFor(logging.DEBUG):
-                logger.debug(
-                    "Batch %d at %s",
-                    i,
-                    datetime.fromtimestamp(batch[0].get("timestamp")),
-                )
+        started = time.monotonic()
+        edits_processed = 0
+        for i, batch in enumerate(grouper(s.stream(fetch_from), self.BATCH_SIZE)):
             Edit.ingest_edits(batch)
+            edits_processed += sum(edit is not None for edit in batch)
+            if i % self.PROGRESS_EVERY == 0:
+                logger.info(
+                    "Processed %d edits in %d batches (%.0f edits/min)",
+                    edits_processed,
+                    i + 1,
+                    edits_processed * 60 / max(time.monotonic() - started, 1),
+                )
 
         logger.info("End of stream")

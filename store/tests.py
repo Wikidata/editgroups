@@ -15,6 +15,7 @@ from .models import Tool
 from .models import Edit
 from .models import Batch
 from .stream import WikiEditStream
+from .management.commands.listener import Command as ListenerCommand
 from tagging.utils import FileBasedDiffInspector
 from tagging.utils import BatchInspectorStub
 from revert.models import RevertTask
@@ -365,6 +366,12 @@ class WikiEditStreamTest(unittest.TestCase):
                 break
             self.assertEqual('wikidatawiki', edit['wiki'])
         self.assertEqual(s.headers["User-Agent"], "EditGroups (https://www.wikidata.org/wiki/Wikidata:Edit_groups)")
+
+class ListenerLoggingTest(unittest.TestCase):
+    def test_settings_configure_the_logger_by_its_module_name(self):
+        # listener.py uses getLogger(__name__); if that name and the settings key drift apart,
+        # the listener's logs would silently fall through to the root logger.
+        self.assertEqual(settings.LISTENER_LOGGER, ListenerCommand.__module__)
 
 class PagesTest(TestCase):
 
