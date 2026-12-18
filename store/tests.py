@@ -23,6 +23,7 @@ from tagging.utils import BatchInspectorStub, FileBasedDiffInspector
 
 from .management.commands.listener import Command as ListenerCommand
 from .management.commands.manual_listener import Command as ManualListenerCommand
+from .management.commands.find_gaps import Command as FindGapsCommand
 from .models import Batch, Edit, Tool
 from .wikihistory import WikiHistory, to_stream_change, to_stream_log_event
 from .stream import WikiEditStream
@@ -562,6 +563,18 @@ class FindGapsTest(TestCase):
                           '2018-03-02 13:00 -> 2018-03-06 16:39  (4 d 3 h)'], out.getvalue().splitlines())
         with self.assertRaises(CommandError):
             call_command('find_gaps', tool='OR', start='2018-03-07', end='2018-03-01')
+
+    def test_gaps_paginate(self):
+        # chunks smaller than the number of batches, with batches starting at the same time
+        tool = Tool.objects.get(shortid='OR')
+        for i in range(5):
+            start = datetime(2018, 3, 1, 10, tzinfo=UTC) if i < 2 else datetime(2018, 3, 1 + 2 * i, tzinfo=UTC)
+            Batch.objects.create(tool=tool, user='Pintoch', uid=str(i), summary='', started=start, ended=start,
+                                  nb_edits=1, nb_distinct_pages=1, nb_new_pages=0, nb_reverted_edits=0, total_diffsize=0)
+        out = StringIO()
+        with patch.object(FindGapsCommand, 'CHUNK', 2):
+            call_command('find_gaps', tool='OR', start='2018-03-01', end='2018-03-31', stdout=out)
+        self.assertEqual(3, len(out.getvalue().splitlines()))
 
 class WikiHistoryTest(unittest.TestCase):
     start = datetime(2018, 3, 6, 16, 39, 18, tzinfo=UTC)

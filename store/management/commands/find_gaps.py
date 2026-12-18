@@ -8,6 +8,7 @@ something went wrong: with the tool, or with the ingestion of its edits.
 from datetime import timedelta
 
 from django.core.management.base import BaseCommand, CommandError
+from django.db.models import Q
 
 from store.management.commands.manual_listener import Command as ManualListenerCommand
 from store.models import Batch
@@ -28,9 +29,28 @@ class Command(BaseCommand):
             raise CommandError("The end date must be after the start date")
         min_gap = timedelta(days=options["days"])
         last_edit = None  # time of the latest edit seen so far
-        batches = Batch.objects.filter(tool__shortid=options["tool"], started__lt=end, ended__gte=start).order_by("started").values("started", "ended")
-        for batch in batches:
+        for batch in self.batches(options["tool"], start, end):
             if last_edit and batch["started"] - last_edit >= min_gap:
                 gap = batch["started"] - last_edit
                 self.stdout.write(f"{last_edit:%Y-%m-%d %H:%M} -> {batch['started']:%Y-%m-%d %H:%M}  ({gap.days} d {gap.seconds // 3600} h)")
             last_edit = max(last_edit or batch["ended"], batch["ended"])
+
+    CHUNK = 1000
+
+    def batches(self, tool, start, end):
+        """
+        Yields the batches of the tool in the time span by increasing start,
+        in chunks: MySQL buffers whole query results in memory.
+        """
+        batches = Batch.objects.filter(tool__shortid=tool, ended__gte=start).values("id", "started", "ended")
+        last = None  # (started, id) of the last batch yielded
+        while True:
+            chunk = batches.filter(started__lt=end)
+            if last:
+                chunk = chunk.filter(Q(started__gt=last[0]) | Q(started=last[0], id__gt=last[1]))
+            chunk = list(chunk.order_by("started", "id")[: self.CHUNK])
+            if not chunk:
+                return
+            for batch in chunk:
+                yield batch
+            last = (chunk[-1]["started"], chunk[-1]["id"])
