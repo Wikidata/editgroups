@@ -440,7 +440,7 @@ class ManualListenerTest(TestCase):
             history.return_value.changes.return_value = self.events
             call_command('manual_listener', **options)
         history.return_value.changes.assert_called_once_with(
-            command.parse_date(options['start'], 'start'), command.parse_date(options['end'], 'end'))
+            command.parse_bound(options['start'], 'start'), command.parse_bound(options['end'], 'end'))
 
     def test_ingests_missed_edits_only(self):
         # before the replay: the three missed edits are missing
@@ -473,6 +473,42 @@ class ManualListenerTest(TestCase):
         edits = list(batch.edits.all())
         self.assertTrue(all(e.oldlength == 50 for e in edits if e.id in self.missed))
         self.assertEqual(sum(e.newlength - e.oldlength for e in edits), batch.total_diffsize)
+
+    def log_change(self, **overrides):
+        change = {'id': -660928862, 'type': 'log', 'log_action': 'delete', 'namespace': 0,
+                  'title': 'Q50570219', 'user': 'Pintoch', 'comment': 'deleting gibberish items ([[Wikidata:Edit groups/OR/ca7d7cc|discuss]])',
+                  'parsedcomment': '', 'bot': False, 'minor': False, 'patrolled': False,
+                  'timestamp': int(self.end.timestamp()), 'revision': {}, 'length': {},
+                  'meta': {'uri': 'https://www.wikidata.org/wiki/Q50570219'}}
+        change.update(overrides)
+        return change
+
+    def test_tool_matched_deletion(self):
+        # a deletion whose summary carries the batch id is an edit of the tool
+        self.replay_with(list(self.events) + [self.log_change()])
+        deletion = Edit.objects.get(changetype='delete')
+        self.assertEqual(self.batch, deletion.batch)
+        self.assertEqual(52, Batch.objects.get(id=self.batch.id).nb_edits)
+        # replaying again does not ingest it twice
+        self.replay_with(list(self.events) + [self.log_change()])
+        self.assertEqual(1, Edit.objects.filter(changetype='delete').count())
+        self.assertEqual(52, Batch.objects.get(id=self.batch.id).nb_edits)
+
+    def test_undo_in_range_reverts_recovered_edit(self):
+        # the listener missed an edit and the undo that followed it
+        undone = next(e for e in self.events if e['id'] in self.missed)
+        undo = dict(undone, id=undone['id'] + 1, user='SomeoneElse', comment='/* undo:0||%d| */ undo' % undone['revision']['new'],
+                    revision={'old': undone['revision']['new'], 'new': undone['revision']['new'] + 1},
+                    timestamp=undone['timestamp'] + 60, length={'old': undone['length']['new'], 'new': undone['length']['old']})
+        self.replay_with(list(self.events) + [undo])
+        self.assertTrue(Edit.objects.get(newrevid=undone['revision']['new']).reverted)
+        self.assertEqual(1, Batch.objects.get(id=self.batch.id).nb_reverted_edits)
+
+    def replay_with(self, events):
+        options = {'tool': 'OR', 'start': self.start.isoformat(), 'end': self.end.isoformat()}
+        with patch('store.management.commands.manual_listener.WikiHistory') as history:
+            history.return_value.changes.return_value = events
+            call_command('manual_listener', **options)
 
     def test_replaying_twice_changes_nothing(self):
         self.replay()

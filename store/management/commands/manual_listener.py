@@ -48,7 +48,7 @@ class Command(BaseCommand):
             help="End of the time range, e.g. 2026-12-17T03:00:00Z or 2026-12-17",
         )
 
-    def parse_date(self, value, name):
+    def parse_bound(self, value, name):
         """
         Parses an ISO 8601 datetime, or a plain date (yyyy-mm-dd) which is
         taken as the start (00:00:00) or the end (23:59:59) of that day, in UTC.
@@ -73,28 +73,41 @@ class Command(BaseCommand):
     def known_revisions(tool, changes):
         """
         Returns the ids of the changes made with the tool, and among those
-        the ones whose revision was already captured: the listener stores
-        edits under their recent change id, not their revision id.
+        the ones already captured. The listener stores edits under their
+        recent change id, which the replay does not know, so revisions are
+        matched by revision id and deletions/restorations by page and time.
         """
         tool_changes = set()
-        changes_by_revid = defaultdict(list)
-        revids_by_uid = defaultdict(list)
+        changes_by_uid = defaultdict(list)
         for change in changes:
             match = tool.match_edit(change)
             if match:
-                revid = change["revision"]["new"]
                 tool_changes.add(change["id"])
-                changes_by_revid[revid].append(change["id"])
-                revids_by_uid[match.uid].append(revid)
+                changes_by_uid[match.uid].append(change)
         known = set()
-        for uid, revids in revids_by_uid.items():
-            batch = Batch.objects.filter(tool=tool, uid=uid).first()
-            if batch:
-                captured = Edit.objects.filter(
-                    batch=batch, newrevid__in=revids
-                ).values_list("newrevid", flat=True)
-                for revid in captured:
-                    known.update(changes_by_revid[revid])
+        for uid, uid_changes in changes_by_uid.items():
+            batches = Batch.objects.filter(tool=tool, uid=uid)
+            if not batches:
+                continue
+            revids = [c["revision"]["new"] for c in uid_changes if c["revision"]]
+            captured_revids = set(
+                Edit.objects.filter(batch__in=batches, newrevid__in=revids).values_list(
+                    "newrevid", flat=True
+                )
+            )
+            for change in uid_changes:
+                if change["revision"]:
+                    if change["revision"]["new"] in captured_revids:
+                        known.add(change["id"])
+                else:
+                    log = Edit.objects.filter(
+                        batch__in=batches,
+                        changetype=change["log_action"],
+                        title=change["title"],
+                        timestamp=datetime.fromtimestamp(change["timestamp"], UTC),
+                    )
+                    if log.exists():
+                        known.add(change["id"])
         return tool_changes, known
 
     def get_tool(self, tool_id):
@@ -108,8 +121,8 @@ class Command(BaseCommand):
 
     def handle(self, *args, **options):
         tool = self.get_tool(options["tool"])
-        start = self.parse_date(options["start"], "start")
-        end = self.parse_date(options["end"], "end")
+        start = self.parse_bound(options["start"], "start")
+        end = self.parse_bound(options["end"], "end")
         if end < start:
             raise CommandError("The end date must be after the start date")
 
@@ -133,8 +146,14 @@ class Command(BaseCommand):
             new_changes = [
                 c for c in changes_in_batch if c["id"] in tool_changes - known
             ]
-            unresolved.extend(c for c in new_changes if c["length"]["old"] is None)
-            Edit.ingest_edits(new_changes, tools=[tool])
+            unresolved.extend(
+                c for c in new_changes if c["revision"] and c["length"]["old"] is None
+            )
+            # other users' edits are ingested too: undos and deletions in the
+            # range revert the edits that the listener had missed
+            Edit.ingest_edits(
+                [c for c in changes_in_batch if c["id"] not in known], tools=[tool]
+            )
             if i % self.PROGRESS_EVERY == 0:
                 self.stdout.write(
                     f"{nb_seen} edits seen so far, {nb_known} already captured"
@@ -143,9 +162,7 @@ class Command(BaseCommand):
         if not nb_changes:
             raise CommandError("No change was found in this range")
 
-        self.stdout.write(
-            f"Replayed in {(monotonic() - started) / 60:.0f} minutes"
-        )
+        self.stdout.write(f"Replayed in {(monotonic() - started) / 60:.0f} minutes")
         nb_resolved = self.resolve_old_lengths(history, unresolved)
         self.stdout.write(
             f"Resolved lengths in {(monotonic() - started) / 60:.0f} minutes"
