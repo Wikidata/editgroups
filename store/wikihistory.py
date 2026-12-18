@@ -7,6 +7,7 @@ and restorations. Unlike the edit stream (~9 days) or `list=recentchanges`
 
 import heapq
 import time
+from urllib.parse import quote
 from datetime import datetime
 
 import requests
@@ -16,6 +17,10 @@ from django.conf import settings
 # the bot flag is not available there.
 ARVPROP = "ids|timestamp|user|comment|parsedcomment|size|flags"
 LEPROP = "ids|type|user|timestamp|comment|parsedcomment|title"
+
+
+def page_uri(title):
+    return settings.MEDIAWIKI_BASE_URL + quote(title.replace(" ", "_"), safe="/:")
 
 
 def to_unix_timestamp(iso_timestamp):
@@ -44,7 +49,7 @@ def to_stream_change(rc, page, old_length=None):
         "timestamp": to_unix_timestamp(rc["timestamp"]),
         "revision": {"old": rc["parentid"], "new": rc["revid"]},
         "length": {"old": 0 if rc["parentid"] == 0 else old_length, "new": rc["size"]},
-        "meta": {"uri": settings.MEDIAWIKI_BASE_URL + page["title"]},
+        "meta": {"uri": page_uri(page["title"])},
     }
 
 
@@ -69,7 +74,7 @@ def to_stream_log_event(log):
         "timestamp": to_unix_timestamp(log["timestamp"]),
         "revision": {},
         "length": {},
-        "meta": {"uri": settings.MEDIAWIKI_BASE_URL + log["title"]},
+        "meta": {"uri": page_uri(log["title"])},
     }
 
 
@@ -105,9 +110,9 @@ class WikiHistory:
             except (requests.HTTPError, requests.exceptions.JSONDecodeError):
                 if attempt == self.MAX_RETRIES - 1:
                     raise
-                retry_after = response.headers.get("Retry-After")
+                retry_after = response.headers.get("Retry-After", "")
                 delay = self.RETRY_DELAY * 2**attempt
-                time.sleep(int(retry_after) if retry_after else delay)
+                time.sleep(int(retry_after) if retry_after.isdigit() else delay)
 
     def changes(self, start, end):
         """
@@ -145,15 +150,18 @@ class WikiHistory:
         in the same (or previous) page of results; otherwise it is None,
         to be resolved later with `sizes_of` for the revisions of interest.
         """
-        previous_sizes = {}  # revision id -> size, for parents in the previous page
+        previous_sizes = {}  # sizes in the previous response, for parents of the first revisions of a page group
         for data in self.query(params):
-            sizes = dict(previous_sizes)
+            sizes = {}  # revision id -> size, in this response
             for page in data["query"]["allrevisions"]:
                 for rc in page["revisions"]:
                     sizes[rc["revid"]] = rc["size"]
+            sizes_with_previous = {**previous_sizes, **sizes}
             previous_sizes = sizes
             changes = [
-                to_stream_change(rc, page, old_length=sizes.get(rc["parentid"]))
+                to_stream_change(
+                    rc, page, old_length=sizes_with_previous.get(rc["parentid"])
+                )
                 for page in data["query"]["allrevisions"]
                 for rc in page["revisions"]
             ]
