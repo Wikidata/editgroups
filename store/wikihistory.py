@@ -101,18 +101,41 @@ class WikiHistory:
             params.update(data["continue"])
 
     def get(self, params):
+        """
+        Returns one API response. Network errors, rate limits, server
+        errors and non-JSON bodies are retried with an increasing delay;
+        API errors are raised right away, as retrying would not help.
+        """
         for attempt in range(self.MAX_RETRIES):
-            response = self.session.get(self.endpoint, params=params, timeout=30)
             try:
-                if response.status_code in (429, 503) or response.status_code >= 500:
-                    raise requests.HTTPError(response=response)
-                return response.json()
-            except (requests.HTTPError, requests.exceptions.JSONDecodeError):
-                if attempt == self.MAX_RETRIES - 1:
+                response = self.session.get(self.endpoint, params=params, timeout=30)
+            except requests.RequestException:
+                response = None
+            data = None
+            if response is not None:
+                try:
+                    data = response.json()
+                except requests.exceptions.JSONDecodeError:
+                    data = None
+                if data is not None and "error" in data:
+                    raise RuntimeError(data["error"].get("info", "MediaWiki API error"))
+                transient = (
+                    response.status_code == 429
+                    or response.status_code >= 500
+                    or data is None
+                )
+                if not transient:
+                    return data
+            if attempt == self.MAX_RETRIES - 1:
+                if response is None:
                     raise
-                retry_after = response.headers.get("Retry-After", "")
-                delay = self.RETRY_DELAY * 2**attempt
-                time.sleep(int(retry_after) if retry_after.isdigit() else delay)
+                if data is None:
+                    response.raise_for_status()
+                    raise RuntimeError("MediaWiki API returned a non-JSON response")
+                response.raise_for_status()
+            retry_after = response.headers.get("Retry-After", "") if response else ""
+            delay = self.RETRY_DELAY * 2**attempt
+            time.sleep(int(retry_after) if retry_after.isdigit() else delay)
 
     def changes(self, start, end):
         """

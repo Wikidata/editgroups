@@ -598,6 +598,22 @@ class WikiHistoryTest(unittest.TestCase):
         self.assertEqual(['delete'], m.request_history[1].qs['letype'])
         self.assertEqual(3, len(m.request_history))
 
+    def test_api_error(self):
+        # an API error is raised right away, without retrying
+        error = {'error': {'code': 'permissiondenied', 'info': 'nope'}}
+        with requests_mock.mock() as m:
+            m.get(settings.MEDIAWIKI_API_ENDPOINT, [{'json': error}])
+            with self.assertRaisesRegex(RuntimeError, 'nope'):
+                WikiHistory().sizes_of([110])
+        self.assertEqual(1, len(m.request_history))
+
+    def test_retries_transient_errors(self):
+        pages = [{'status_code': 503, 'text': '<html>busy</html>'}, {'json': {'query': {'pages': []}}}]
+        with requests_mock.mock() as m:
+            m.get(settings.MEDIAWIKI_API_ENDPOINT, pages)
+            WikiHistory().get({'prop': 'revisions'})
+        self.assertEqual(2, len(m.request_history))
+
     def test_sizes_of(self):
         missing = {'pageid': 1, 'missing': True}
         pages = [{'query': {'pages': [{'revisions': [{'revid': 110, 'size': 1}]}, missing]}}]
