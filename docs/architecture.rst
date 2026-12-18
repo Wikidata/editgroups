@@ -39,6 +39,16 @@ This process can be invoked directly as a Django management command::
 
 It can be run as an `attached daemon to uwsgi <https://uwsgi-docs.readthedocs.io/en/latest/AttachingDaemons.html>`_.
 
+When edits were missed over a longer period (for instance because the listener was down for
+more than the few days of history kept by the EventStream), they can be recovered for a given
+tool by replaying the edit history of the wiki through the MediaWiki Action API::
+
+   python3 manage.py manual_listener --tool OR --start 2026-10-01 --end 2026-10-02
+
+Edits which were already captured are left untouched; undos and deletions in the range are
+applied to the recovered edits too. Edits recovered this way are stored without the bot flag,
+which the API does not expose.
+
 In the interest of running EditGroups on other Wikibase instances which do not have an associated EventStream
 endpoint, it would be great to add the possibility on ingesting edits by polling the recent changes too.
 
