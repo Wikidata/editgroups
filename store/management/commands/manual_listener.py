@@ -157,7 +157,7 @@ class Command(BaseCommand):
             )
             if i % self.PROGRESS_EVERY == 0:
                 self.stdout.write(
-                    f"{nb_seen} edits seen so far, {nb_known} already captured"
+                    f"[{start}] {nb_seen} edits seen so far, {nb_known} already captured"
                 )
 
         if not nb_changes:
