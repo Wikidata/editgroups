@@ -2,6 +2,7 @@
 import json
 import unittest
 from datetime import datetime, timedelta
+from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -546,6 +547,21 @@ class ManualListenerTest(TestCase):
                 call_command('manual_listener', tool='OR', start=self.start.isoformat(), end=self.end.isoformat())
         self.assertEqual(48, Edit.objects.filter(batch=self.batch).count())
 
+
+class BatchGapsTest(TestCase):
+    def test_gaps(self):
+        tool = Tool.objects.get(shortid='OR')
+        for start, end in [(datetime(2018, 3, 1, 10, tzinfo=UTC), datetime(2018, 3, 1, 11, tzinfo=UTC)),
+                           (datetime(2018, 3, 2, 12, tzinfo=UTC), datetime(2018, 3, 2, 13, tzinfo=UTC)),
+                           (datetime(2018, 3, 6, 16, 39, tzinfo=UTC), datetime(2018, 3, 6, 16, 41, tzinfo=UTC))]:
+            Batch.objects.create(tool=tool, user='Pintoch', uid=start.isoformat(), summary='', started=start, ended=end,
+                                  nb_edits=1, nb_distinct_pages=1, nb_new_pages=0, nb_reverted_edits=0, total_diffsize=0)
+        out = StringIO()
+        call_command('batch_gaps', tool='OR', start='2018-03-01', end='2018-03-07', stdout=out)
+        self.assertEqual(['2018-03-01 11:00 -> 2018-03-02 12:00  (1 d 1 h)',
+                          '2018-03-02 13:00 -> 2018-03-06 16:39  (4 d 3 h)'], out.getvalue().splitlines())
+        with self.assertRaises(CommandError):
+            call_command('batch_gaps', tool='OR', start='2018-03-07', end='2018-03-01')
 
 class WikiHistoryTest(unittest.TestCase):
     start = datetime(2018, 3, 6, 16, 39, 18, tzinfo=UTC)

@@ -48,7 +48,8 @@ class Command(BaseCommand):
             help="End of the time range, e.g. 2026-12-17T03:00:00Z or 2026-12-17",
         )
 
-    def parse_bound(self, value, name):
+    @staticmethod
+    def parse_bound(value, name):
         """
         Parses an ISO 8601 datetime, or a plain date (yyyy-mm-dd) which is
         taken as the start (00:00:00) or the end (23:59:59) of that day, in UTC.
