@@ -15,5 +15,5 @@ cached-property==2.0.1
 requests-oauthlib==2.0.0
 celery==5.5.3
 requests-mock==1.12.1
-lxml==6.1.0
+lxml==6.2.1
 djangorestframework-csv==3.0.2
