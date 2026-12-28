@@ -11,7 +11,30 @@ EditGroups
 
 {% block mainBody %}
 <h3>Recent edit groups</h3>
-<p>This shows the latest batches of edits on <a href="{{ MEDIAWIKI_BASE_URL }}">{{ MEDIAWIKI_NAME }}</a>. You can click on users, tags and tools to filter on these criteria.</p>
+<p>This shows the latest batches of edits on <a href="{{ MEDIAWIKI_BASE_URL }}">{{ MEDIAWIKI_NAME }}</a>.</p>
+{% filter_options results tagging_form as options %}
+<form method="get" class="form-inline">
+    <label for="filter-user">User</label>
+    <input id="filter-user" name="user" class="form-control" list="batch-users" value="{{ tagging_form.user }}">
+    <datalist id="batch-users">
+        {% for user in options.users %}<option value="{{ user }}"></option>{% endfor %}
+    </datalist>
+    <label for="filter-tool">Tool</label>
+    <select id="filter-tool" name="tool" class="form-control">
+        <option value="">All tools</option>
+        {% for id, name in options.tools %}
+        <option value="{{ id }}"{% if id == tagging_form.tool %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+    </select>
+    <label for="filter-tags">Tags</label>
+    <select id="filter-tags" name="tags" multiple class="form-control">
+        {% for id, name in options.tags %}
+        <option value="{{ id }}"{% if id in tagging_form.tags %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+    </select>
+    <button type="submit" class="btn btn-primary">Filter</button>
+    <a href="{% url 'list-batches' %}" class="btn btn-default">Clear filters</a>
+</form>
 <table class="table table-striped table-condensed">
         <tr>
                 <th>UID</th>
@@ -26,27 +49,15 @@ EditGroups
 {% for batch in results %}
         <tr>
                 <td><a href="{{ batch.url }}">{{ batch.uid }}</a></td>
-                <td>
-                    {% if batch.author == request.GET.user %}
-                    <a href="{% set_get_param "user" None %}" class="selected-user" rel="nofollow">{{ batch.author }}</a>
-                    {% else %}
-                    <a href="{% set_get_param "user" batch.author %}" rel="nofollow">{{ batch.author }}</a>
-                    {% endif %}
-                </td>
+                <td>{{ batch.author }}</td>
                 <td><a href="{{ batch.url }}">{% if batch.summary %}{{ batch.summary }}{% else %}(no summary){% endif %}</a></td>
                 <td class="numeric-column">{% for tag in batch.sorted_tags %}
-                        {% if tag.display_name %}<a href="{% tagbutton tag %}" class="label {% if tag.id in tagging_form.tags %}selected-tag{% endif %}" style="background-color: {{ tag.color }}" rel="nofollow">{{ tag.display_name }}</a>{% endif %}
+                        {% if tag.display_name %}<span class="label {% if tag.id in tagging_form.tags %}selected-tag{% endif %}" style="background-color: {{ tag.color }}">{{ tag.display_name }}</span>{% endif %}
                 {% endfor %}</td>
                 <td class="numeric-column">{{ batch.avg_diffsize|diffsize }}</td>
                 <td class="numeric-column">{{ batch.nb_edits }}&nbsp;&nbsp;</td>
                 <td>{{ batch.ended|parsetime|ago }}</td>
-                <td>
-                    {% if batch.tool.shortid == request.GET.tool %}
-                    <a href="{% set_get_param "tool" None %}" class="selected-user" rel="nofollow">{{ batch.tool.name }}</a>
-                    {% else %}
-                    <a href="{% set_get_param "tool" batch.tool.shortid %}" rel="nofollow">{{ batch.tool.name }}</a>
-                    {% endif %}
-                </td>
+                <td>{{ batch.tool.name }}</td>
         </tr>
 {% endfor %}
 </table>

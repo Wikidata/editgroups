@@ -423,6 +423,34 @@ b'archived,author,avg_diffsize,duration,editing_speed,ended,entities_speed,full_
         response = self.client.get(reverse('list-batches')+'?tool=OR&tags='+tag.id)
         self.check_html(response)
 
+    def test_batch_filters_are_form_controls(self):
+        self.client.force_login(self.user)
+        response = self.client.get(reverse('list-batches'), {
+            'user': self.batch.user, 'tool': 'OR',
+        })
+        self.check_html(response)
+        self.assertContains(response, self.batch.url)
+        self.assertContains(response, 'name="user"')
+        self.assertContains(response, 'name="tool"')
+        self.assertContains(response, 'name="tags" multiple')
+        self.assertContains(response, 'value="OR" selected')
+        self.assertNotContains(response, 'href="{}?'.format(reverse('list-batches')))
+
+    def test_multiple_tag_filters_preserve_existing_urls(self):
+        self.client.force_login(self.user)
+        tag = self.batch.tags.first().id
+        response = self.client.get(reverse('list-batches'), {'tags': tag})
+        self.assertContains(response, self.batch.url)
+        tags = ['missing-tag', tag]
+        for value in (tags, ','.join(tags)):
+            with self.subTest(value=value):
+                response = self.client.get(reverse('list-batches'), {'tags': value})
+                self.check_html(response)
+                self.assertNotContains(response, self.batch.url)
+                self.assertEqual(response.context['tagging_form']['tags'], tags)
+                for tag in tags:
+                    self.assertContains(response, 'value="{}" selected'.format(tag))
+
     def test_batch(self):
         response = self.client.get(self.batch.url)
         self.check_html(response)
